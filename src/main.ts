@@ -331,6 +331,8 @@ async function startScanning() {
     err.hidden = false;
     return;
   }
+  // Starting the camera can interrupt web audio on iPhones: wake it up again.
+  unlockAudio();
   $('startOverlay').hidden = true;
   mode = 'scanning';
   $('camScreen').classList.add('scanning');
@@ -727,6 +729,9 @@ function fillVoices() {
 }
 
 async function init() {
+  // Phones only allow sound after a tap, and the camera can interrupt it again later,
+  // so every tap anywhere re-arms audio and speech (cheap and harmless).
+  document.addEventListener('pointerdown', () => { unlockAudio(); unlockSpeech(); }, { capture: true, passive: true });
   if (location.hash === '#debug') Object.assign(window, { __dex: { loadCv, findCards, warpNameStrip, state: () => ({ frameNo, busy, aiBusy, lockedId, focus: !!focus, specialVotes, mode }) } });
   for (const [l, uri] of Object.entries(settings.voices)) if (uri) setVoiceChoice(l as Lang, uri);
   placePanels();
