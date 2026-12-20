@@ -77,14 +77,37 @@ export function setVoiceChoice(lang: Lang, voiceURI: string): void {
   chosen[lang] = voiceURI;
 }
 
+// Voices that turned out to make no sound on this device (some phones list voices
+// the browser can't actually play). Remembered so they are never picked again.
+const BAD_KEY = 'dex.silentVoices';
+function loadBad(): Set<string> {
+  try {
+    return new Set(JSON.parse(localStorage.getItem(BAD_KEY) || '[]'));
+  } catch {
+    return new Set();
+  }
+}
+const badVoices = loadBad();
+function markBad(v: SpeechSynthesisVoice) {
+  badVoices.add(v.voiceURI);
+  try {
+    localStorage.setItem(BAD_KEY, JSON.stringify([...badVoices]));
+  } catch {
+    /* storage unavailable */
+  }
+}
+
 function voiceFor(lang: Lang): SpeechSynthesisVoice | undefined {
-  const list = listVoices(lang);
+  const list = listVoices(lang).filter((v) => !badVoices.has(v.voiceURI));
   return list.find((v) => v.voiceURI === chosen[lang]) || list[0];
 }
 
 /** iOS only lets pages speak after speech was started from a tap; call this from one. */
+let unlocked = false;
 export function unlockSpeech(): void {
-  if (!speechSupported) return;
+  if (!speechSupported || unlocked) return;
+  unlocked = true;
+  speechSynthesis.resume(); // iOS can leave speech stuck in "paused"
   const u = new SpeechSynthesisUtterance(' ');
   u.volume = 0;
   speechSynthesis.speak(u);
@@ -110,23 +133,64 @@ export function sentences(text: string): string[] {
   return out;
 }
 
+let job = 0; // bumps on every speak/stop so stale callbacks do nothing
+
 /** Speaks the pieces one after another, like the Pokédex reading an entry. */
 export function speak(parts: string | string[], lang: Lang): void {
   if (!speechSupported) return;
-  speechSynthesis.cancel();
-  const voice = voiceFor(lang);
   const pieces = (Array.isArray(parts) ? parts : [parts]).flatMap(sentences);
-  for (const text of pieces) {
+  if (!pieces.length) return;
+  const my = ++job;
+  speechSynthesis.resume();
+  // iOS drops speech queued right after cancel(), so only cancel when something is
+  // actually playing, and then give it a moment.
+  const busy = speechSynthesis.speaking || speechSynthesis.pending;
+  if (busy) speechSynthesis.cancel();
+  setTimeout(() => {
+    if (my === job) queue(pieces, lang, voiceFor(lang), my);
+  }, busy ? 150 : 0);
+}
+
+function queue(pieces: string[], lang: Lang, voice: SpeechSynthesisVoice | undefined, my: number) {
+  let started = false;
+  let fellBack = false;
+  // If a chosen voice makes no sound (never starts, or "finishes" a sentence instantly),
+  // forget it and read the entry again with the system's default voice for the language.
+  const fallBack = () => {
+    if (fellBack || my !== job || !voice) return;
+    fellBack = true;
+    markBad(voice);
+    speechSynthesis.cancel();
+    setTimeout(() => { if (my === job) queue(pieces, lang, undefined, my); }, 150);
+  };
+  const watchdog = voice ? setTimeout(() => { if (!started) fallBack(); }, 2500) : 0;
+  pieces.forEach((text, i) => {
     const u = new SpeechSynthesisUtterance(text);
     u.lang = voice?.lang || BCP47[lang];
     if (voice) u.voice = voice;
     // Natural voices sound best at their own pitch; a touch slower is clearer for kids.
     u.rate = lang === 'en' ? 0.95 : 0.92;
     u.pitch = 1;
+    let t0 = 0;
+    u.onstart = () => {
+      started = true;
+      t0 = performance.now();
+    };
+    if (i === 0 && voice) {
+      u.onend = () => {
+        clearTimeout(watchdog);
+        if (t0 && text.length >= 4 && performance.now() - t0 < 120) fallBack();
+      };
+      u.onerror = (e) => {
+        clearTimeout(watchdog);
+        if (e.error !== 'interrupted' && e.error !== 'canceled') fallBack();
+      };
+    }
     speechSynthesis.speak(u);
-  }
+  });
 }
 
 export function stopSpeaking(): void {
-  if (speechSupported) speechSynthesis.cancel();
+  job++;
+  if (speechSupported && (speechSynthesis.speaking || speechSynthesis.pending)) speechSynthesis.cancel();
 }
